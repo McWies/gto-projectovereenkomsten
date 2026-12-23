@@ -17,6 +17,24 @@ function dateToNl(isoDate) {
   return `${d}-${m}-${y}`
 }
 
+// ── Einddatum & betalingstermijn ──────────────────────────────────────────
+// Zonder invoer blijven de teksten zoals ze altijd in de overeenkomsten stonden.
+const STANDAARD_EINDDATUM = '3 tot 6 maanden'
+const STANDAARD_BETALING = '2 weken'
+
+// Betalingstermijn van de klant zoals die in de klantovereenkomst komt.
+// Leeg, of de oude startwaarde '14 dagen' (= 2 weken, werd nooit in de overeenkomst
+// gebruikt) -> standaard '2 weken'. Alles wat Wies zelf invult blijft staan.
+function betalingVoorKlant(klant) {
+  const b = (klant?.betaling || '').trim()
+  return (!b || b.toLowerCase() === '14 dagen') ? STANDAARD_BETALING : b
+}
+
+// Voorgestelde einddatum bij een nieuwe overeenkomst (instelling 'Standaard einddatum')
+function einddatumStandaard(db) {
+  return (db?.template_settings?.einddatum_default || '').trim() || STANDAARD_EINDDATUM
+}
+
 async function validateOvereenkomst({ ent, selKlant, selProj, selMons }) {
   const tb = selKlant.tekenbevoegden.find(t => t.id === selProj.tb_id) || selKlant.tekenbevoegden[0] || { naam: '' }
 
@@ -45,9 +63,9 @@ async function validateOvereenkomst({ ent, selKlant, selProj, selMons }) {
   }
 }
 
-async function downloadOvereenkomsten({ ent, selKlant, selProj, selMons, form, tarieven, toast }) {
+async function downloadOvereenkomsten({ ent, selKlant, selProj, selMons, form, tarieven, toast, db }) {
   const tb = selKlant.tekenbevoegden.find(t => t.id === selProj.tb_id) || selKlant.tekenbevoegden[0] || { naam: '' }
-  await downloadOvereenkomstenMet({ ent, selKlant, selProj, selMons, form, tarieven, tbNaam: tb.naam, toast, db })
+  return await downloadOvereenkomstenMet({ ent, selKlant, selProj, selMons, form, tarieven, tbNaam: tb.naam, toast, db })
 }
 
 async function downloadOvereenkomstenMet({ ent, selKlant, selProj, selMons, form, tarieven, tbNaam, toast, db }) {
@@ -91,6 +109,7 @@ async function downloadOvereenkomstenMet({ ent, selKlant, selProj, selMons, form
       btw: selKlant.btw || '',
       contact: selKlant.contact || '',
       fmail: selKlant.fmail || '',
+      betaling: betalingVoorKlant(selKlant),   // alleen de klantovereenkomst; ZZP houdt '2 WEKEN'
     },
     project: {
       nr: selProj.nr,
@@ -98,6 +117,7 @@ async function downloadOvereenkomstenMet({ ent, selKlant, selProj, selMons, form
       werkadres: selProj.werkadres || '',
     },
     tekenbevoegde: tbNaam || '',
+    einddatum: (form.einddatum || '').trim() || einddatumStandaard(db),   // vrije tekst, ZZP + klant
     startdatum_nl: dateToNl(form.start),
     startdatum_iso: form.start || new Date().toISOString().slice(0, 10),
     handtekendatum_nl: dateToNl(form.signdate),
@@ -127,7 +147,7 @@ async function downloadOvereenkomstenMet({ ent, selKlant, selProj, selMons, form
     }
     if (!serverReady) {
       toast('Server reageert niet — probeer het over een minuut opnieuw')
-      return
+      return false
     }
   } catch {}
 
@@ -144,7 +164,7 @@ async function downloadOvereenkomstenMet({ ent, selKlant, selProj, selMons, form
     if (!res.ok) {
       const err = await res.json().catch(() => ({}))
       toast(`Fout: ${err.error || 'genereren mislukt'}`)
-      return
+      return false
     }
 
     const blob = await res.blob()
@@ -157,8 +177,10 @@ async function downloadOvereenkomstenMet({ ent, selKlant, selProj, selMons, form
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
     toast('Download gestart ✓')
+    return true
   } catch (e) {
     toast('Kon geen verbinding maken met de generator. Probeer het zo nogmaals (server kan opstarten).')
+    return false
   }
 }
 
@@ -306,12 +328,14 @@ function TransactieScreen({ db, save, toast, rec, terug }) {
 
   const [overzicht, setOverzicht] = useState({
     entiteit: ent,
-    klant: { ...liveKlant },
+    klant: { ...liveKlant, betaling: betalingVoorKlant(liveKlant) },
     project: { ...liveProj },
     tekenbevoegde: snap.tekenbevoegde,
     monteurs: liveMons.map(m => ({ ...m })),
     startdatum: snap.startdatum,
     signdate: snap.signdate,
+    // Einddatum hoort bij deze transactie (niet bij de klant); oudere transacties: standaard
+    einddatum: snap.einddatum || einddatumStandaard(db),
     omschr: snap.omschr,
     tarieven: { ...snap.tarieven },
   })
@@ -373,9 +397,10 @@ function TransactieScreen({ db, save, toast, rec, terug }) {
     const updatedMons = overzicht.monteurs.map(om => monteurs.find(m => m.id === om.id) || om)
 
     const tbNaam = overzicht.tekenbevoegde?.naam || ''
-    const form = { start: overzicht.startdatum, signdate: overzicht.signdate, omschr: overzicht.omschr }
+    const form = { start: overzicht.startdatum, signdate: overzicht.signdate, omschr: overzicht.omschr, einddatum: overzicht.einddatum }
 
-    await downloadOvereenkomstenMet({ ent, selKlant: updatedKlant, selProj: updatedProj, selMons: updatedMons, form, tarieven: overzicht.tarieven, tbNaam, toast, db: newDb })
+    const gelukt = await downloadOvereenkomstenMet({ ent, selKlant: updatedKlant, selProj: updatedProj, selMons: updatedMons, form, tarieven: overzicht.tarieven, tbNaam, toast, db: newDb })
+    if (!gelukt) { setDownloading(false); return }   // genereren mislukt: transactie ongewijzigd laten
 
     // Update de snapshot in de bestaande transactie
     const updatedRec = {
@@ -392,6 +417,7 @@ function TransactieScreen({ db, save, toast, rec, terug }) {
         monteurs: updatedMons.map(m => ({ ...m })),
         startdatum: form.start,
         signdate: form.signdate,
+        einddatum: form.einddatum,
         omschr: form.omschr,
         tarieven: { ...overzicht.tarieven },
       },
@@ -449,6 +475,7 @@ function TransactieScreen({ db, save, toast, rec, terug }) {
           <EditField label="BTW-nummer" value={overzicht.klant.btw} onChange={v => updateOv('klant.btw', v)} />
           <EditField label="Contactpersoon" value={overzicht.klant.contact} onChange={v => updateOv('klant.contact', v)} />
           <EditField label="Factuur e-mail" value={overzicht.klant.fmail} onChange={v => updateOv('klant.fmail', v)} />
+          <EditField label="Betalingstermijn (alleen klantovereenkomst)" value={overzicht.klant.betaling} placeholder="bijv. 30 dagen" onChange={v => updateOv('klant.betaling', v)} />
         </div>
       </div>
 
@@ -502,6 +529,7 @@ function TransactieScreen({ db, save, toast, rec, terug }) {
             <input type="date" className="finput ov-input" value={overzicht.signdate || ''} onChange={e => updateOv('signdate', e.target.value)} />
           </div>
         </div>
+        <EditField label="Einddatum (vrije tekst — geldt voor ZZP- én klantovereenkomst)" value={overzicht.einddatum} placeholder="bijv. 31-03-2027 of 3 tot 6 maanden" onChange={v => updateOv('einddatum', v)} />
       </div>
 
       {/* Monteurs & tarieven */}
@@ -619,14 +647,18 @@ function NieuweOvereenkomst({ db, save, toast }) {
   // ── Stap 4 → 5: bouw bewerkbaar overzicht ─────────────────────────────────
   function buildOverzicht() {
     const tb = selKlant.tekenbevoegden.find(t => t.id === selProj.tb_id) || selKlant.tekenbevoegden[0] || null
+    // Einddatum wordt NIET per klant onthouden: elke nieuwe overeenkomst start met de standaard
+    const einddatum = einddatumStandaard(db)
+    setForm(f => ({ ...f, einddatum }))
     setOverzicht({
       entiteit: ent,
-      klant: { ...selKlant },
+      klant: { ...selKlant, betaling: betalingVoorKlant(selKlant) },
       project: { ...selProj },
       tekenbevoegde: tb ? { ...tb } : null,
       monteurs: selMons.map(m => ({ ...m })),
       startdatum: form.start,
       signdate: form.signdate,
+      einddatum,
       omschr: form.omschr || selProj.omschr || '',
       tarieven: { ...tarieven },
     })
@@ -700,6 +732,10 @@ function NieuweOvereenkomst({ db, save, toast }) {
 
     } else if (parts[0] === 'signdate') {
       setForm(f => ({ ...f, signdate: value }))
+
+    } else if (parts[0] === 'einddatum') {
+      // Alleen voor deze overeenkomst — bewust niet naar het klant-/projectprofiel geschreven
+      setForm(f => ({ ...f, einddatum: value }))
     }
   }
 
@@ -776,10 +812,38 @@ function NieuweOvereenkomst({ db, save, toast }) {
     setNieuwTbInput('')
   }
 
+  // ── Transactie vastleggen ─────────────────────────────────────────────────
+  // Elke gegenereerde overeenkomst wordt een transactie met een volledige snapshot,
+  // zodat je hem later vanaf het dashboard kunt heropenen en aanpassen.
+  function bewaarTransactie(basisDb, { klantObj, projObj, mons, formObj, tarievenObj }) {
+    const rec = {
+      id: uid(),
+      monteur: mons.map(m => m.naam).join(', '),
+      klant: klantObj.naam,
+      projnr: `${projObj.nr} + ${mons.map(m => getPersnr(m, ent)).join(', ')}`,
+      entiteit: ENTS[ent].naam,
+      entKey: ent,
+      datum: new Date().toLocaleDateString('nl-NL'),
+      snapshot: {
+        entiteit: ent,
+        klant: { ...klantObj },
+        project: { ...projObj },
+        tekenbevoegde: overzicht?.tekenbevoegde || null,
+        monteurs: mons.map(m => ({ ...m })),
+        startdatum: formObj.start,
+        signdate: formObj.signdate,
+        einddatum: formObj.einddatum,
+        omschr: formObj.omschr,
+        tarieven: { ...tarievenObj },
+      },
+    }
+    save({ ...basisDb, recent: [...(basisDb.recent || []), rec] })
+  }
+
   // ── Download ──────────────────────────────────────────────────────────────
   async function handleDownload() {
     if (!overzicht) return
-    const { updatedKlant, updatedProj, updatedMons } = syncOverzichtNaarDb()
+    const { newDb: gesyncteDb, updatedKlant, updatedProj, updatedMons } = syncOverzichtNaarDb()
     setDownloading(true)
 
     const updatedSelKlant = updatedKlant || selKlant
@@ -789,6 +853,7 @@ function NieuweOvereenkomst({ db, save, toast }) {
       start: overzicht.startdatum || form.start,
       signdate: overzicht.signdate || form.signdate,
       omschr: overzicht.omschr || form.omschr,
+      einddatum: overzicht.einddatum || form.einddatum,
     }
     const updatedTarieven = overzicht.tarieven || tarieven
 
@@ -804,31 +869,11 @@ function NieuweOvereenkomst({ db, save, toast }) {
     }
 
     // Bouw payload direct hier om de stale tb_id lookup te omzeilen
-    await downloadOvereenkomstenMet({ ent, selKlant: updatedSelKlant, selProj: updatedSelProj, selMons: updatedSelMons, form: updatedForm, tarieven: updatedTarieven, tbNaam, toast, db })
+    const gelukt = await downloadOvereenkomstenMet({ ent, selKlant: updatedSelKlant, selProj: updatedSelProj, selMons: updatedSelMons, form: updatedForm, tarieven: updatedTarieven, tbNaam, toast, db })
+    if (!gelukt) { setDownloading(false); return }   // genereren mislukt: niets vastleggen, geen succesmelding
 
-    // Sla op in recente overeenkomsten — inclusief volledige snapshot voor herbewerking
-    const rec = {
-      id: uid(),
-      monteur: updatedSelMons.map(m => m.naam).join(', '),
-      klant: updatedSelKlant.naam,
-      projnr: `${updatedSelProj.nr} + ${updatedSelMons.map(m => getPersnr(m, ent)).join(', ')}`,
-      entiteit: ENTS[ent].naam,
-      entKey: ent,
-      datum: new Date().toLocaleDateString('nl-NL'),
-      // Volledige snapshot voor heropenen als transactie
-      snapshot: {
-        entiteit: ent,
-        klant: { ...updatedSelKlant },
-        project: { ...updatedSelProj },
-        tekenbevoegde: overzicht?.tekenbevoegde || null,
-        monteurs: updatedSelMons.map(m => ({ ...m })),
-        startdatum: updatedForm.start,
-        signdate: updatedForm.signdate,
-        omschr: updatedForm.omschr,
-        tarieven: { ...updatedTarieven },
-      },
-    }
-    save({ ...db, recent: [...(db.recent || []), rec] })
+    // Sla op in recente overeenkomsten (op basis van de net gesynchroniseerde profielen)
+    bewaarTransactie(gesyncteDb || db, { klantObj: updatedSelKlant, projObj: updatedSelProj, mons: updatedSelMons, formObj: updatedForm, tarievenObj: updatedTarieven })
     setDownloaded(true)
     setDownloading(false)
   }
@@ -877,7 +922,19 @@ function NieuweOvereenkomst({ db, save, toast }) {
     setOntbrekendModal(null)
     toast('Aanvullingen opgeslagen — overeenkomsten worden gegenereerd...')
     setDownloading(true)
-    await downloadOvereenkomsten({ ent, selKlant: updatedKlant, selProj: updatedProj, selMons: updatedMons, form, tarieven, toast })
+    // Gebruik de waarden uit het overzicht (datums, einddatum, tarieven) zoals in handleDownload
+    const formVoorDownload = {
+      start: overzicht?.startdatum || form.start,
+      signdate: overzicht?.signdate || form.signdate,
+      omschr: overzicht?.omschr || form.omschr,
+      einddatum: overzicht?.einddatum || form.einddatum,
+    }
+    const tarievenVoorDownload = overzicht?.tarieven || tarieven
+    const gelukt = await downloadOvereenkomsten({ ent, selKlant: updatedKlant, selProj: updatedProj, selMons: updatedMons, form: formVoorDownload, tarieven: tarievenVoorDownload, toast, db: newDb })
+    if (gelukt) {
+      bewaarTransactie(newDb, { klantObj: updatedKlant, projObj: updatedProj, mons: updatedMons, formObj: formVoorDownload, tarievenObj: tarievenVoorDownload })
+      setDownloaded(true)
+    }
     setDownloading(false)
   }
 
@@ -1123,6 +1180,9 @@ function NieuweOvereenkomst({ db, save, toast }) {
                 <input className="finput ov-input" type="date" value={overzicht.signdate || ''} onChange={ev => updateOv('signdate', ev.target.value)} />
               </div>
               <div className="ov-field full-width">
+                <EditField label="Einddatum (vrije tekst — geldt voor ZZP- én klantovereenkomst, wordt niet onthouden)" value={overzicht.einddatum} placeholder="bijv. 31-03-2027 of 3 tot 6 maanden" onChange={v => updateOv('einddatum', v)} />
+              </div>
+              <div className="ov-field full-width">
                 <EditField label="Opdrachtomschrijving" value={overzicht.omschr} onChange={v => updateOv('omschr', v)} multiline />
               </div>
             </div>
@@ -1136,6 +1196,7 @@ function NieuweOvereenkomst({ db, save, toast }) {
               <EditField label="BTW-nummer" value={overzicht.klant.btw} onChange={v => updateOv('klant.btw', v)} />
               <EditField label="Contactpersoon" value={overzicht.klant.contact} onChange={v => updateOv('klant.contact', v)} />
               <EditField label="Factuur e-mail" value={overzicht.klant.fmail} onChange={v => updateOv('klant.fmail', v)} />
+              <EditField label="Betalingstermijn (alleen klantovereenkomst, wordt onthouden bij de klant)" value={overzicht.klant.betaling} placeholder="bijv. 30 dagen" onChange={v => updateOv('klant.betaling', v)} />
             </div>
 
             {/* Tekenbevoegde */}
